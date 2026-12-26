@@ -1,7 +1,7 @@
 extern fn getenv(name: *const char) -> *const char;
 extern fn time(timer: *mut i64) -> i64;
-extern fn Sleep(ms: u32) -> void;
-extern fn GetCommandLineA() -> *const char;
+extern fn cp_sleep_ms(ms: i64);
+extern fn cp_cmd_line() -> *const char;
 extern fn malloc(size: usize) -> *mut void;
 extern fn free(ptr: *mut void) -> void;
 extern fn fopen(path: *const char, mode: *const char) -> *mut void;
@@ -21,12 +21,12 @@ fn time_s() -> i64 {
 
 fn sleep_ms(ms: i64) {
     if ms > 0 {
-        Sleep(ms as u32);
+        cp_sleep_ms(ms);
     }
 }
 
 fn cmd_line() -> *const char {
-    return GetCommandLineA();
+    return cp_cmd_line();
 }
 
 fn read_file_all(path: *const char) -> *mut char {

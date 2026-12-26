@@ -21,47 +21,59 @@ use cprime_compiler::token::{SourceSpan, Token};
     name = "cprime",
     version,
     about = "Compiler for the C-Prime (.cp) systems programming language",
-    long_about = "cprime compiles C-Prime (.cp) source files to machine code via LLVM.\n\n\
-        Phase 1 implements the CLI harness and lexer; Phase 2 adds parsing.\n\
-        Use `cprime --lex FILE` to dump the token stream, or `cprime --parse FILE`\n\
-        to validate and summarize the parsed AST."
+    long_about = "Compiler for the C-Prime (.cp) systems programming language.\n\n\
+        cprime FILE.cp          build an executable\n\
+        cprime --run FILE.cp    build and run it\n\
+        cprime --check FILE.cp  type check only"
 )]
 struct Cli {
-    
+    /// Source file to compile
     #[arg(value_name = "FILE")]
     input: PathBuf,
 
-    
+    /// Print the tokens and stop
     #[arg(long)]
     lex: bool,
 
-    
+    /// Parse, print a summary and stop
     #[arg(long)]
     parse: bool,
 
-    
+    /// Type check and stop
     #[arg(long)]
     check: bool,
 
-    
+    /// Build the program and run it immediately
+    #[arg(short, long)]
+    run: bool,
+
+    /// Optimise the generated code
+    #[arg(short = 'O', long)]
+    release: bool,
+
+    /// Output path (an object file unless --link is given)
     #[arg(short = 'o', long, value_name = "PATH")]
     output: Option<PathBuf>,
 
-    
-    #[arg(long, value_name = "PATH", requires = "output")]
+    /// Also write LLVM IR to this path
+    #[arg(long, value_name = "PATH")]
     emit_llvm: Option<PathBuf>,
 
-    
+    /// Link an executable at the output path
     #[arg(long, requires = "output")]
     link: bool,
 
-    
+    /// Extra library to link (repeatable)
     #[arg(long, value_name = "NAME")]
     link_lib: Vec<String>,
 
-    
+    /// Extra library search directory (repeatable)
     #[arg(long, value_name = "DIR")]
     lib_path: Vec<PathBuf>,
+
+    /// Arguments passed to the program with --run (after `--`)
+    #[arg(last = true, requires = "run")]
+    args: Vec<String>,
 }
 
 fn main() -> ExitCode {
@@ -69,7 +81,23 @@ fn main() -> ExitCode {
     run(cli)
 }
 
-fn print_diag(source: &str, span: &SourceSpan) {
+/// Where each line of the include-expanded source came from.
+type LineMap = Vec<(PathBuf, u32)>;
+
+/// Print an error against the file and line the user actually wrote.
+fn report(message: &str, source: &str, span: &SourceSpan, file: &str, map: &LineMap) {
+    let loc = &span.start;
+    let mut message = message.to_string();
+    if let Some((path, line)) = map.get((loc.line as usize).saturating_sub(1)) {
+        let from = format!("{file}:{}:", loc.line);
+        let to = format!("{}:{line}:", path.display());
+        message = message.replacen(&from, &to, 1);
+    }
+    eprintln!("error: {message}");
+    print_diag(source, span, map);
+}
+
+fn print_diag(source: &str, span: &SourceSpan, map: &LineMap) {
     let loc = &span.start;
     let Some(line) = source.lines().nth(loc.line.saturating_sub(1) as usize) else {
         return;
@@ -81,10 +109,13 @@ fn print_diag(source: &str, span: &SourceSpan) {
         1
     };
     let col = loc.column.saturating_sub(1) as usize;
-    let nwidth = format!("{}", loc.line).len();
+    let shown = map
+        .get((loc.line as usize).saturating_sub(1))
+        .map_or(loc.line as u32, |(_, l)| *l);
+    let nwidth = format!("{shown}").len();
     let pad = " ".repeat(nwidth);
     eprintln!("{pad} |");
-    eprintln!("{:>nwidth$} | {line}", loc.line);
+    eprintln!("{shown:>nwidth$} | {line}");
     eprintln!("{pad} | {}{}", " ".repeat(col), "^".repeat(width));
 }
 
@@ -106,7 +137,8 @@ fn run(cli: Cli) -> ExitCode {
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     let mut stack = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let source = match expand_includes(&source, &dir, &mut stack, &mut seen) {
+    let mut map = LineMap::new();
+    let source = match expand_includes(&source, &cli.input, &dir, &mut stack, &mut seen, &mut map) {
         Ok(src) => src,
         Err(err) => {
             eprintln!("error: {err}");
@@ -115,12 +147,12 @@ fn run(cli: Cli) -> ExitCode {
     };
 
     let file_name = cli.input.display().to_string();
-    let tokens = match Lexer::new(&source, file_name).tokenize() {
+    let tokens = match Lexer::new(&source, file_name.clone()).tokenize() {
         Ok(tokens) => tokens,
         Err(err) => {
-            eprintln!("error: {err}");
             let start = err.location().clone();
-            print_diag(&source, &SourceSpan::new(start.clone(), start));
+            let span = SourceSpan::new(start.clone(), start);
+            report(&err.to_string(), &source, &span, &file_name, &map);
             return ExitCode::FAILURE;
         }
     };
@@ -134,8 +166,7 @@ fn run(cli: Cli) -> ExitCode {
     let program = match parser.parse_program() {
         Ok(program) => program,
         Err(err) => {
-            eprintln!("error: {err}");
-            print_diag(&source, err.span());
+            report(&err.to_string(), &source, err.span(), &file_name, &map);
             return ExitCode::FAILURE;
         }
     };
@@ -148,8 +179,7 @@ fn run(cli: Cli) -> ExitCode {
     let errors = cprime_compiler::typechecker::check_program(&program);
     if !errors.is_empty() {
         for err in &errors {
-            eprintln!("error: {err}");
-            print_diag(&source, err.span());
+            report(&err.to_string(), &source, err.span(), &file_name, &map);
         }
         eprintln!("error: type checking failed with {} error(s)", errors.len());
         return ExitCode::FAILURE;
@@ -160,93 +190,130 @@ fn run(cli: Cli) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    
-    
     #[cfg(feature = "codegen")]
-    if cli.output.is_some() || cli.emit_llvm.is_some() || cli.link {
-        return emit(&program, &cli);
+    {
+        emit(&program, &cli)
     }
 
-    
-    
-    
-    eprintln!("error: compilation is not yet implemented; use `cprime --lex FILE`, `cprime --parse FILE` or `cprime --check FILE` to inspect the front end");
-    ExitCode::from(2)
+    #[cfg(not(feature = "codegen"))]
+    {
+        eprintln!("error: this build of cprime has no code generator; rebuild with `cargo build --release --features codegen`");
+        ExitCode::from(2)
+    }
 }
-
-
 
 #[cfg(feature = "codegen")]
 fn emit(program: &Program, cli: &Cli) -> ExitCode {
-    use cprime_compiler::codegen::{emit_llvm_ir_to_file, emit_object};
-    let output = cli.output.clone().unwrap_or_else(|| {
-        let mut p = cli.input.clone();
-        p.set_extension("o");
-        p
-    });
-    let mut ok = true;
+    use cprime_compiler::codegen::{emit_llvm_ir_to_file, emit_object_with};
+
     if let Some(path) = &cli.emit_llvm {
-        match emit_llvm_ir_to_file(program, path) {
-            Ok(()) => println!("wrote LLVM IR to `{}`", path.display()),
-            Err(err) => {
-                eprintln!("error: {err}");
-                ok = false;
-            }
+        if let Err(err) = emit_llvm_ir_to_file(program, path) {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+        println!("wrote LLVM IR to `{}`", path.display());
+        if cli.output.is_none() && !cli.run {
+            return ExitCode::SUCCESS;
         }
     }
-    if ok && !cli.link {
-        match emit_object(program, &output) {
-            Ok(()) => println!("wrote object file to `{}`", output.display()),
+
+    if cli.run {
+        return build_and_run(program, cli);
+    }
+
+    let ok = match &cli.output {
+        Some(output) if !cli.link => match emit_object_with(program, output, cli.release) {
+            Ok(()) => {
+                println!("wrote object file to `{}`", output.display());
+                true
+            }
             Err(err) => {
                 eprintln!("error: {err}");
-                ok = false;
+                false
+            }
+        },
+        Some(output) => link_object(program, output, cli, false),
+        None => {
+            let stem = cli.input.file_stem().unwrap_or_default();
+            let mut output = PathBuf::from(stem);
+            output.set_extension(std::env::consts::EXE_EXTENSION);
+            if output == cli.input {
+                eprintln!("error: refusing to overwrite the source file; pass -o");
+                false
+            } else {
+                link_object(program, &output, cli, false)
             }
         }
-    } else if ok && cli.link {
-        ok = link_object(program, &output, &cli.link_lib, &cli.lib_path);
-    }
-    if ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    };
+    if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-
-
-
-
-
+#[cfg(feature = "codegen")]
+fn build_and_run(program: &Program, cli: &Cli) -> ExitCode {
+    let dir = std::env::temp_dir().join(format!("cprime-run-{}", std::process::id()));
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        eprintln!("error: cannot create `{}`: {err}", dir.display());
+        return ExitCode::FAILURE;
+    }
+    let exe = dir.join("program").with_extension(std::env::consts::EXE_EXTENSION);
+    let code = if link_object(program, &exe, cli, true) {
+        match std::process::Command::new(&exe).args(&cli.args).status() {
+            Ok(status) => match status.code() {
+                Some(c) => ExitCode::from(c as u8),
+                None => {
+                    eprintln!("error: program crashed ({status})");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(err) => {
+                eprintln!("error: failed to start the program: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    } else {
+        ExitCode::FAILURE
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    code
+}
 
 #[cfg(feature = "codegen")]
-fn link_object(
-    program: &Program,
-    output: &std::path::Path,
-    link_libs: &[String],
-    lib_paths: &[std::path::PathBuf],
-) -> bool {
-    use cprime_compiler::codegen::emit_object;
+fn link_object(program: &Program, output: &std::path::Path, cli: &Cli, quiet: bool) -> bool {
+    use cprime_compiler::codegen::emit_object_with;
 
     let obj = output.with_extension("cprime.o");
-    if let Err(err) = emit_object(program, &obj) {
+    if let Err(err) = emit_object_with(program, &obj, cli.release) {
         eprintln!("error: {err}");
+        return false;
+    }
+    let runtime = output.with_extension("cprime-runtime.c");
+    if let Err(err) = std::fs::write(&runtime, include_str!("../runtime/runtime.c")) {
+        eprintln!("error: cannot write `{}`: {err}", runtime.display());
+        let _ = std::fs::remove_file(&obj);
         return false;
     }
 
     
     let clang = find_clang();
     let mut cmd = std::process::Command::new(&clang);
-    cmd.arg(&obj).arg("-o").arg(output);
-    for dir in lib_paths {
+    cmd.arg(&obj).arg(&runtime).arg("-o").arg(output);
+    for dir in &cli.lib_path {
         cmd.arg(format!("-L{}", dir.display()));
     }
-    for lib in link_libs {
+    for lib in &cli.link_lib {
         cmd.arg(format!("-l{lib}"));
     }
-    match cmd.output() {
+    if !cfg!(windows) {
+        cmd.arg("-lm");
+    }
+    let result = cmd.output();
+    let _ = std::fs::remove_file(&obj);
+    let _ = std::fs::remove_file(&runtime);
+    match result {
         Ok(out) if out.status.success() => {
-            let _ = std::fs::remove_file(&obj);
-            println!("wrote executable to `{}`", output.display());
+            if !quiet {
+                println!("wrote executable to `{}`", output.display());
+            }
             true
         }
         Ok(out) => {
@@ -256,12 +323,10 @@ fn link_object(
                 clang.display(),
                 stderr.trim_end()
             );
-            let _ = std::fs::remove_file(&obj);
             false
         }
         Err(err) => {
             eprintln!("error: failed to run `{}`: {err}", clang.display());
-            let _ = std::fs::remove_file(&obj);
             false
         }
     }
@@ -299,9 +364,11 @@ fn find_clang() -> std::path::PathBuf {
 
 fn expand_includes(
     source: &str,
+    file: &std::path::Path,
     base_dir: &std::path::Path,
     stack: &mut Vec<std::path::PathBuf>,
     seen: &mut std::collections::HashSet<std::path::PathBuf>,
+    map: &mut LineMap,
 ) -> Result<String, String> {
     let mut out = String::new();
     for (i, line) in source.lines().enumerate() {
@@ -330,7 +397,7 @@ fn expand_includes(
                             .parent()
                             .map(|p| p.to_path_buf())
                             .unwrap_or_else(|| std::path::PathBuf::from("."));
-                        out.push_str(&expand_includes(&text, &sub_dir, stack, seen)?);
+                        out.push_str(&expand_includes(&text, &path, &sub_dir, stack, seen, map)?);
                         stack.pop();
                         continue;
                     }
@@ -339,7 +406,7 @@ fn expand_includes(
         }
         out.push_str(line);
         out.push('\n');
-        let _ = i;
+        map.push((file.to_path_buf(), i as u32 + 1));
     }
     Ok(out)
 }

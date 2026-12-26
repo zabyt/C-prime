@@ -25,6 +25,9 @@ use crate::token::SourceSpan;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum TypeError {
+    #[error("{span}: function `{name}` does not return a value on every path")]
+    MissingReturn { span: SourceSpan, name: String },
+
     #[error("{span}: undefined variable `{name}`")]
     UndefinedVariable { span: SourceSpan, name: String },
 
@@ -179,10 +182,67 @@ pub enum TypeError {
     MissingLetType { span: SourceSpan, name: String },
 }
 
+/// Whether control can never fall off the end of `stmts`.
+fn block_returns(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_returns)
+}
+
+fn stmt_returns(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Expr(Expr::Return { .. }) => true,
+        Stmt::Expr(Expr::Match { arms, .. }) => {
+            !arms.is_empty() && arms.iter().all(|a| match &a.body {
+                    MatchArmBody::Expr(e) => matches!(e, Expr::Return { .. }),
+                    MatchArmBody::Block(b) => block_returns(&b.stmts),
+                })
+        }
+        Stmt::Block(b) => block_returns(&b.stmts),
+        Stmt::If(s) => if_returns(s),
+        // `while true` without a `break` never falls through.
+        Stmt::While(s) => {
+            matches!(s.condition, Expr::Literal(LiteralExpr::Bool(true), _)) && !has_break(&s.body.stmts)
+        }
+        Stmt::Switch(s) => {
+            s.arms.iter().any(|a| a.pattern.is_none())
+                && s.arms.iter().all(|a| !has_break(&a.body))
+                && s.arms.last().is_some_and(|a| block_returns(&a.body))
+        }
+        _ => false,
+    }
+}
+
+fn if_returns(s: &IfStmt) -> bool {
+    block_returns(&s.then_block.stmts)
+        && match &s.else_branch {
+            Some(ElseBranch::Block(b)) => block_returns(&b.stmts),
+            Some(ElseBranch::If(next)) => if_returns(next),
+            None => false,
+        }
+}
+
+/// A `break` that would leave the enclosing loop or switch.
+fn has_break(stmts: &[Stmt]) -> bool {
+    fn in_if(s: &IfStmt) -> bool {
+        has_break(&s.then_block.stmts)
+            || match &s.else_branch {
+                Some(ElseBranch::Block(b)) => has_break(&b.stmts),
+                Some(ElseBranch::If(next)) => in_if(next),
+                None => false,
+            }
+    }
+    stmts.iter().any(|s| match s {
+        Stmt::Break(_) => true,
+        Stmt::Block(b) => has_break(&b.stmts),
+        Stmt::If(s) => in_if(s),
+        _ => false,
+    })
+}
+
 impl TypeError {
     pub fn span(&self) -> &SourceSpan {
         match self {
-            TypeError::UndefinedVariable { span, .. }
+            TypeError::MissingReturn { span, .. }
+            | TypeError::UndefinedVariable { span, .. }
             | TypeError::UndefinedType { span, .. }
             | TypeError::UndefinedFunction { span, .. }
             | TypeError::UndefinedMethod { span, .. }
@@ -838,6 +898,16 @@ impl TypeChecker {
             );
         }
         self.check_block(&f.body);
+        let needs_value = !matches!(self.return_ty, None | Some(CType::Void));
+        if needs_value && f.name != "main" && !f.is_abstract && !block_returns(&f.body.stmts)
+            && !matches!(f.body.stmts.last(), Some(Stmt::Expr(Expr::Match { arms, .. }))
+                if arms.iter().all(|a| matches!(a.body, MatchArmBody::Expr(_))))
+        {
+            self.errors.push(TypeError::MissingReturn {
+                span: f.span.clone(),
+                name: f.name.clone(),
+            });
+        }
         self.scopes.pop_scope();
         self.current_struct = None;
         self.fn_generics = Vec::new();
