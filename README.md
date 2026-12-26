@@ -48,11 +48,24 @@ Set `LLVM_SYS_221_PREFIX` to the LLVM install directory if not on PATH.
 
 ## Run
 
-    cargo run -- --check examples/demo.cp                       # typecheck
-    cargo run -- --lex examples/demo.cp                         # dump tokens
-    cargo run -- --parse examples/demo.cp                       # parse AST
-    cargo run --features codegen -- examples/demo.cp --link -o demo.exe
-    ./demo.exe
+Build the compiler once, then use it directly (it is in `target/release/`):
+
+    cargo build --release --features codegen
+
+    cprime-compiler --run examples/demo.cp             # build and run
+    cprime-compiler examples/demo.cp                   # build ./demo (demo.exe on Windows)
+    cprime-compiler --run -O examples/demo.cp          # optimised
+    cprime-compiler --run examples/demo.cp -- a b      # pass arguments
+    cprime-compiler --check examples/demo.cp           # typecheck only
+
+Linking needs `clang` on `PATH`. Programs work on Windows and Linux; macOS
+support is written but untested.
+
+## Runtime checks
+
+Fixed-array and `Vec` indexing out of bounds, and integer division by zero, stop
+the program with a `runtime error:` message and exit code 101. Raw pointer
+indexing is not checked.
 
 ## Examples
 

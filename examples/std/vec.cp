@@ -12,6 +12,8 @@ extern fn malloc(size: usize) -> *mut void;
 extern fn free(ptr: *mut void) -> void;
 extern fn realloc(ptr: *mut void, size: usize) -> *mut void;
 
+extern fn cp_bounds_fail(index: usize, length: usize);
+
 struct Vec[T] {
     data: *mut T,
     length: usize,
@@ -42,10 +44,16 @@ impl Vec[T] {
     }
 
     fn get(&self, i: usize) -> T {
+        if i >= self.length {
+            cp_bounds_fail(i, self.length);
+        }
         return self.data[i];
     }
 
     fn set(&mut self, i: usize, value: T) {
+        if i >= self.length {
+            cp_bounds_fail(i, self.length);
+        }
         self.data[i] = value;
     }
 
@@ -62,6 +70,7 @@ impl Vec[T] {
             self.length = self.length - 1;
             return self.data[self.length];
         }
+        cp_bounds_fail(0, 0);
         return self.data[0];
     }
 
@@ -83,6 +92,9 @@ impl Vec[T] {
     }
 
     fn remove(&mut self, i: usize) -> T {
+        if i >= self.length {
+            cp_bounds_fail(i, self.length);
+        }
         let out = self.data[i];
         let mut j: usize = i;
         while j + 1 < self.length {
@@ -96,11 +108,10 @@ impl Vec[T] {
     }
 
     fn last(&self) -> T {
-        let mut i: usize = self.length;
-        if i > 0 {
-            i = i - 1;
+        if self.length == 0 {
+            cp_bounds_fail(0, 0);
         }
-        return self.data[i];
+        return self.data[self.length - 1];
     }
 
     fn reserve(&mut self, extra: usize) {

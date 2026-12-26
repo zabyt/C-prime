@@ -257,6 +257,6 @@ Test suites:
 - Every statement ends with `;`
 - `&` and `|` bind looser than `==` / `!=`: write `(a & b) != 0`
 - Pointer arithmetic (ptr + 1) is not supported; use `buf[i]`
-- Array literals `[1, 2, 3]` are parsed/typechecked but codegen is incomplete
+- Raw pointer indexing is not bounds-checked (fixed arrays and `Vec` are)
 
 This guide reflects the language features currently implemented in this project.

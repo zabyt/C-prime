@@ -3,6 +3,7 @@ include "../std/string.cp";
 include "../std/vec.cp";
 
 extern fn system(cmd: *const char) -> i32;
+extern fn cp_is_windows() -> i32;
 
 fn is_space(c: char) -> bool {
     return c == ' ' as char || c == '\t' as char || c == '\n' as char || c == '\r' as char;
@@ -36,7 +37,10 @@ fn main() -> i32 {
     if args.len() >= 2 as usize {
         path = args.get(1);
     }
-    let mut cmd: String = String::from_cstr("dir /b ");
+    let mut cmd: String = String::from_cstr("ls ");
+    if cp_is_windows() != 0 {
+        cmd = String::from_cstr("dir /b ");
+    }
     let mut i: i64 = 0;
     while path.cstr()[i as usize] != 0 as char {
         cmd.push(path.cstr()[i as usize]);

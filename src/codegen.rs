@@ -88,7 +88,17 @@ pub fn emit_llvm_ir_to_file(program: &ast::Program, path: &Path) -> Result<(), C
 
 
 pub fn emit_object(program: &ast::Program, path: &Path) -> Result<(), CodegenError> {
+    emit_object_with(program, path, false)
+}
+
+/// Like [`emit_object`], optionally running LLVM's `O2` pipeline first.
+pub fn emit_object_with(program: &ast::Program, path: &Path, optimize: bool) -> Result<(), CodegenError> {
     run(program, |machine, cg| {
+        if optimize {
+            cg.module
+                .run_passes("default<O2>", machine, inkwell::passes::PassBuilderOptions::create())
+                .map_err(|err| CodegenError::Llvm(err.to_string()))?;
+        }
         machine
             .write_to_file(&cg.module, FileType::Object, path)
             .map_err(|err| CodegenError::Llvm(err.to_string()))
@@ -321,6 +331,11 @@ impl<'ctx, 'ast> Codegen<'ast, 'ctx> {
                         self.collect_signature(method, Some(&b.type_name))?;
                     }
                 }
+                ast::Item::Struct(s) => {
+                    for method in &s.methods {
+                        self.collect_signature(method, Some(&s.name))?;
+                    }
+                }
                 ast::Item::ExternFunction(e) => self.collect_extern(e)?,
                 _ => {}
             }
@@ -332,6 +347,14 @@ impl<'ctx, 'ast> Codegen<'ast, 'ctx> {
                 ast::Item::Function(f) => {
                     if f.generics.is_empty() {
                         self.schedule_instance(f.name.clone(), &f.name, None, Vec::new(), Vec::new())?;
+                    }
+                }
+                ast::Item::Struct(s) if s.generics.is_empty() => {
+                    for method in &s.methods {
+                        if method.generics.is_empty() {
+                            let key = self.instance_key(&method.name, Some(&s.name), &[], &[]);
+                            self.schedule_instance(key, &method.name, Some(&s.name), Vec::new(), Vec::new())?;
+                        }
                     }
                 }
                 ast::Item::Impl(b) => {
@@ -817,11 +840,40 @@ impl<'ctx, 'ast> Codegen<'ast, 'ctx> {
             self.define_var(&param.name, slot, param_cty);
         }
 
-        self.gen_block(&f.body)?;
+        // A trailing `match` with value arms is the function's result.
+        let tail = match f.body.stmts.last() {
+            Some(ast::Stmt::Expr(e @ ast::Expr::Match { arms, .. }))
+                if return_ty != CType::Void
+                    && arms.iter().all(|a| {
+                        matches!(&a.body, ast::MatchArmBody::Expr(v) if !matches!(v, ast::Expr::Return { .. }))
+                    }) =>
+            {
+                Some(e)
+            }
+            _ => None,
+        };
+        if let Some(value) = tail {
+            self.push_scope();
+            for stmt in &f.body.stmts[..f.body.stmts.len() - 1] {
+                self.gen_stmt(stmt)?;
+                if self.is_terminated() {
+                    break;
+                }
+            }
+            if !self.is_terminated() {
+                self.emit_return(Some(value), &f.span)?;
+            }
+            self.pop_scope();
+        } else {
+            self.gen_block(&f.body)?;
+        }
 
         self.cleanup_scope();
         self.ensure_not_terminated();
-        if return_ty == CType::Void {
+        if return_ty == CType::Void && self.in_void_main() {
+            let zero = self.context.i32_type().const_zero();
+            self.builder.build_return(Some(&zero)).map_err(|err| self.int_err(err))?;
+        } else if return_ty == CType::Void {
             self.builder.build_return(None).map_err(|err| self.int_err(err))?;
         } else {
             let zero = self.zero_of(&return_ty)?;
@@ -834,6 +886,42 @@ impl<'ctx, 'ast> Codegen<'ast, 'ctx> {
         self.current_generics = prev_gen;
         self.current_fn = None;
         self.current_fn_return = CType::Void;
+        Ok(())
+    }
+
+    fn in_void_main(&self) -> bool {
+        self.current_fn
+            .is_some_and(|f| f.get_name().to_bytes() == b"main")
+            && self.current_fn_return == CType::Void
+    }
+
+    /// Call a runtime failure function when `bad` is true.
+    fn fail_if(
+        &mut self,
+        bad: inkwell::values::IntValue<'ctx>,
+        handler: &str,
+        args: &[inkwell::values::IntValue<'ctx>],
+    ) -> Result<(), CodegenError> {
+        let function = match self.module.get_function(handler) {
+            Some(f) => f,
+            None => {
+                let params: Vec<_> = args.iter().map(|a| a.get_type().into()).collect();
+                let ty = self.context.void_type().fn_type(&params, false);
+                self.module.add_function(handler, ty, None)
+            }
+        };
+        let fail_bb = self.append_block("check.fail");
+        let ok_bb = self.append_block("check.ok");
+        self.builder
+            .build_conditional_branch(bad, fail_bb, ok_bb)
+            .map_err(|err| self.int_err(err))?;
+        self.builder.position_at_end(fail_bb);
+        let values: Vec<BasicMetadataValueEnum<'ctx>> = args.iter().map(|a| (*a).into()).collect();
+        self.builder
+            .build_call(function, &values, "")
+            .map_err(|err| self.int_err(err))?;
+        self.builder.build_unreachable().map_err(|err| self.int_err(err))?;
+        self.builder.position_at_end(ok_bb);
         Ok(())
     }
 
@@ -1113,7 +1201,7 @@ impl<'ctx, 'ast> Codegen<'ast, 'ctx> {
         let elem;
         let nonzero;
         if let Some(b) = bound {
-            elem = self.builder.build_load(elem_llvm, elem_ptr, "for.val").map_err(|err| self.int_err(err))?;
+            elem = None;
             nonzero = self
                 .builder
                 .build_int_compare(IntPredicate::ULT, idx, b.into_int_value(), "for.bound")
@@ -1124,7 +1212,7 @@ impl<'ctx, 'ast> Codegen<'ast, 'ctx> {
                 .build_load(self.context.i8_type(), elem_ptr, "for.val")
                 .map_err(|err| self.int_err(err))?
                 .into_int_value();
-            elem = c.as_basic_value_enum();
+            elem = Some(c.as_basic_value_enum());
             nonzero = self
                 .builder
                 .build_int_compare(IntPredicate::NE, c, self.context.i8_type().const_int(0, false), "for.cond")
@@ -1133,6 +1221,10 @@ impl<'ctx, 'ast> Codegen<'ast, 'ctx> {
         self.builder.build_conditional_branch(nonzero, body_bb, exit_bb).map_err(|err| self.int_err(err))?;
 
         self.builder.position_at_end(body_bb);
+        let elem = match elem {
+            Some(v) => v,
+            None => self.builder.build_load(elem_llvm, elem_ptr, "for.val").map_err(|err| self.int_err(err))?,
+        };
         self.push_scope();
         let var_slot = self
             .builder
@@ -1344,6 +1436,23 @@ impl<'ctx, 'ast> Codegen<'ast, 'ctx> {
         Ok((value.as_basic_value_enum(), CType::Usize))
     }
 
+    /// Emit `e`, letting an array literal take its element type from `expected`.
+    fn emit_expected(
+        &mut self,
+        e: &'ast ast::Expr,
+        expected: Option<&CType>,
+    ) -> Result<(BasicValueEnum<'ctx>, CType), CodegenError> {
+        let prev = self.array_hint.take();
+        if let Some(CType::Array { element, .. }) = expected
+            && !element.contains_generic()
+        {
+            self.array_hint = Some((**element).clone());
+        }
+        let result = self.emit_expr(e);
+        self.array_hint = prev;
+        result
+    }
+
     fn emit_array_repeat(
         &mut self,
         value: &'ast ast::Expr,
@@ -1382,8 +1491,9 @@ impl<'ctx, 'ast> Codegen<'ast, 'ctx> {
         if elements.is_empty() {
             return Err(unsupported(span, "empty array literal needs a type annotation"));
         }
+        let hint = self.array_hint.take();
         let (first_val, elem_ty) = self.emit_expr(&elements[0])?;
-        let concrete = self.array_hint.take().unwrap_or_else(|| default_concrete(&elem_ty));
+        let concrete = hint.unwrap_or_else(|| default_concrete(&elem_ty));
         let llvm_elem = self.llvm_type(&concrete)?;
         let first_val = self.coerce(first_val, &elem_ty, &concrete)?;
         let len = elements.len() as u32;
@@ -1662,6 +1772,14 @@ impl<'ctx, 'ast> Codegen<'ast, 'ctx> {
         let li = lv.into_int_value();
         let ri = rv.into_int_value();
         let signed = is_signed(concrete);
+        if matches!(op, ast::BinaryOp::Div | ast::BinaryOp::Mod) {
+            let zero = ri.get_type().const_zero();
+            let bad = self
+                .builder
+                .build_int_compare(IntPredicate::EQ, ri, zero, "div.zero")
+                .map_err(|err| self.int_err(err))?;
+            self.fail_if(bad, "cp_div_fail", &[])?;
+        }
         let r = match op {
             ast::BinaryOp::Add => self.builder.build_int_add(li, ri, "add"),
             ast::BinaryOp::Sub => self.builder.build_int_sub(li, ri, "sub"),
@@ -1714,7 +1832,7 @@ fn emit_assign(
         span: &SourceSpan,
     ) -> Result<(BasicValueEnum<'ctx>, CType), CodegenError> {
         let (ptr, ty) = self.emit_lvalue(target, span)?;
-        let (vv, vt) = self.emit_expr(value)?;
+        let (vv, vt) = self.emit_expected(value, Some(&ty))?;
         let stored = if op == ast::AssignOp::Assign {
             self.coerce(vv, &vt, &ty)?
         } else {
@@ -1828,7 +1946,7 @@ fn emit_assign(
                     self.struct_literal_hint = Some((dn.clone(), args.clone()));
                 }
             }
-            let (value, vty) = self.emit_expr(expr)?;
+            let (value, vty) = self.emit_expected(expr, ft.as_ref())?;
             self.struct_literal_hint = prev_hint;
             emitted.push((ft, value, vty));
         }
@@ -1902,12 +2020,12 @@ fn emit_assign(
     ) -> Result<(BasicValueEnum<'ctx>, CType), CodegenError> {
         let (scrut, scrut_ty) = self.emit_expr(scrutinee)?;
         let scrut_concrete = default_concrete(&scrut_ty);
-        let scrut_int = self.coerce(scrut, &scrut_ty, &scrut_concrete)?.into_int_value();
+        let scrut = self.coerce(scrut, &scrut_ty, &scrut_concrete)?;
 
         let result_ty = arms
             .iter()
             .find_map(|arm| match &arm.body {
-                ast::MatchArmBody::Expr(e) => Some(self.static_ctype(e)),
+                ast::MatchArmBody::Expr(e) => Some(self.static_ctype(e)).filter(|t| *t != CType::Void),
                 ast::MatchArmBody::Block(_) => None,
             })
             .unwrap_or(CType::Void);
@@ -1939,11 +2057,16 @@ fn emit_assign(
             match &arm.pattern {
                 ast::Pattern::Literal(lit) => {
                     let (pat_val, pat_ty) = self.emit_literal(lit, &arm.span)?;
-                    let pat_val = self.coerce(pat_val, &pat_ty, &scrut_concrete)?.into_int_value();
-                    let eq = self
-                        .builder
-                        .build_int_compare(IntPredicate::EQ, scrut_int, pat_val, "match.eq")
-                        .map_err(|err| self.int_err(err))?;
+                    let pat_val = self.coerce(pat_val, &pat_ty, &scrut_concrete)?;
+                    let eq = if scrut_concrete.is_float() {
+                        self.builder
+                            .build_float_compare(FloatPredicate::OEQ, scrut.into_float_value(), pat_val.into_float_value(), "match.eq")
+                            .map_err(|err| self.int_err(err))?
+                    } else {
+                        self.builder
+                            .build_int_compare(IntPredicate::EQ, scrut.into_int_value(), pat_val.into_int_value(), "match.eq")
+                            .map_err(|err| self.int_err(err))?
+                    };
                     self.builder.build_conditional_branch(eq, body_bb, next_bb).map_err(|err| self.int_err(err))?;
                 }
                 ast::Pattern::Binding(_) | ast::Pattern::Wildcard => {
@@ -1987,17 +2110,21 @@ fn emit_assign(
         let _ = span;
         match value {
             Some(e) => {
-                let (v, vt) = self.emit_expr(e)?;
+                let return_cty = self.current_fn_return_cty();
+                let (v, vt) = self.emit_expected(e, Some(&return_cty))?;
                 self.cleanup_scope();
-                let return_cty = self
-                    .current_fn_return_cty();
                 let v = self.coerce(v, &vt, &return_cty)?;
                 self.builder.build_return(Some(&v)).map_err(|err| self.int_err(err))?;
                 Ok((v, CType::Void))
             }
             None => {
                 self.cleanup_scope();
-                self.builder.build_return(None).map_err(|err| self.int_err(err))?;
+                if self.in_void_main() {
+                    let zero = self.context.i32_type().const_zero();
+                    self.builder.build_return(Some(&zero)).map_err(|err| self.int_err(err))?;
+                } else {
+                    self.builder.build_return(None).map_err(|err| self.int_err(err))?;
+                }
                 Ok((self.context.bool_type().const_zero().as_basic_value_enum(), CType::Void))
             }
         }
@@ -2078,8 +2205,8 @@ fn emit_assign(
     ) -> Result<(BasicValueEnum<'ctx>, CType), CodegenError> {
         let mut values: Vec<BasicValueEnum<'ctx>> = Vec::with_capacity(args.len());
         let mut arg_tys: Vec<CType> = Vec::with_capacity(args.len());
-        for arg in args.iter() {
-            let (v, vt) = self.emit_expr(arg)?;
+        for (i, arg) in args.iter().enumerate() {
+            let (v, vt) = self.emit_expected(arg, sig_template.params.get(i))?;
             values.push(v);
             arg_tys.push(vt);
         }
@@ -2138,28 +2265,29 @@ fn emit_assign(
             
             
             
-            let mut bindings = HashMap::new();
             let params_start = if sig_template.has_self { 1 } else { 0 };
-            let bind_ok = sig_template.params[params_start..]
-                .iter()
-                .zip(arg_tys.iter())
-                .all(|(p, a)| match_type(p, a, &mut bindings));
-            let fully_bound = struct_info.generics.iter().all(|g| bindings.contains_key(g));
-            if bind_ok && fully_bound {
-                struct_info
-                    .generics
+            let infer = |bindings: &mut HashMap<String, CType>| {
+                sig_template.params[params_start..]
                     .iter()
-                    .map(|g| bindings[g].clone())
-                    .collect()
-            } else if let Some((hint_name, hint_args)) = self.struct_literal_hint.take()
-                && hint_name == struct_name
-                && hint_args.len() == struct_info.generics.len()
-            {
-                
-                
-                hint_args
-            } else if bind_ok {
-                return Err(unsupported(span, format!("cannot infer all type arguments for `{struct_name}::{method}`")));
+                    .zip(arg_tys.iter())
+                    .all(|(p, a)| match_type(p, a, bindings))
+                    && struct_info.generics.iter().all(|g| bindings.contains_key(g))
+            };
+            // A declared type (`let b: Box[i32] = Box::new(5)`) wins when the
+            // arguments are compatible with it.
+            let hint = self
+                .struct_literal_hint
+                .take()
+                .filter(|(n, a)| n == struct_name && a.len() == struct_info.generics.len());
+            let mut hinted: HashMap<String, CType> = hint
+                .iter()
+                .flat_map(|(_, a)| struct_info.generics.iter().cloned().zip(a.iter().cloned()))
+                .collect();
+            let mut bindings = HashMap::new();
+            if hint.is_some() && infer(&mut hinted) {
+                struct_info.generics.iter().map(|g| hinted[g].clone()).collect()
+            } else if infer(&mut bindings) {
+                struct_info.generics.iter().map(|g| bindings[g].clone()).collect()
             } else {
                 return Err(unsupported(span, format!("cannot infer type arguments for `{struct_name}::{method}`")));
             }
@@ -2275,7 +2403,9 @@ fn emit_assign(
             .iter()
             .map(|ty| self.llvm_type(ty).map(BasicMetadataTypeEnum::from))
             .collect::<Result<Vec<_>, _>>()?;
-        let fn_ty = if return_cty == CType::Void {
+        let fn_ty = if return_cty == CType::Void && key == "main" {
+            self.context.i32_type().fn_type(&params, false)
+        } else if return_cty == CType::Void {
             self.context.void_type().fn_type(&params, false)
         } else {
             let return_llvm = self.llvm_type(&return_cty)?;
@@ -2789,6 +2919,15 @@ fn emit_assign(
                 let (ival, ity) = self.emit_expr(index)?;
                 let idx = self.coerce(ival, &ity, &CType::I64)?.into_int_value();
                 let llvm_arr = self.llvm_type(&bty)?;
+                if let CType::Array { length, .. } = &bty {
+                    let len = self.context.i64_type().const_int(*length, false);
+                    // Unsigned compare also catches negative indexes.
+                    let bad = self
+                        .builder
+                        .build_int_compare(IntPredicate::UGE, idx, len, "out.of.bounds")
+                        .map_err(|err| self.int_err(err))?;
+                    self.fail_if(bad, "cp_bounds_fail", &[idx, len])?;
+                }
                 let elem_ptr = unsafe {
                     self.builder
                         .build_gep(
@@ -2887,6 +3026,17 @@ fn emit_assign(
     
     
     fn coerce(&mut self, value: BasicValueEnum<'ctx>, from: &CType, to: &CType) -> Result<BasicValueEnum<'ctx>, CodegenError> {
+        // Array literals are built in memory; load them when used as a value.
+        if let (CType::Array { .. }, CType::Array { .. }) = (from, to)
+            && from == to
+            && value.is_pointer_value()
+        {
+            let llvm = self.llvm_type(to)?;
+            return self
+                .builder
+                .build_load(llvm, value.into_pointer_value(), "array.val")
+                .map_err(|err| self.int_err(err));
+        }
         if from == to {
             return Ok(value);
         }
@@ -2990,7 +3140,15 @@ fn emit_assign(
                 .map(|(_, ty)| ty)
                 .or_else(|| self.const_values.get(name).and_then(|expr| Some(self.static_ctype(expr))))
                 .unwrap_or(CType::Void),
-            ast::Expr::Call { .. } => CType::Void,
+            ast::Expr::Call { callee, .. } => match callee.as_ref() {
+                ast::Expr::Var { name, .. } => self
+                    .signatures
+                    .get(name)
+                    .filter(|sig| sig.generics.is_empty())
+                    .and_then(|sig| sig.return_ty.clone())
+                    .unwrap_or(CType::Void),
+                _ => CType::Void,
+            },
             ast::Expr::MethodCall { receiver, method, .. } => {
                 let rt = self.static_ctype(receiver);
                 let (struct_name, struct_args) = match &rt {

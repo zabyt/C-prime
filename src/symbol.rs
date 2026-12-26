@@ -328,7 +328,11 @@ pub fn match_type(
         Generic(name) => {
             let concrete = other.to_concrete();
             match bindings.get(name) {
-                Some(bound) => bound == &concrete,
+                Some(bound) => {
+                    bound == &concrete
+                        || (matches!(other, IntLiteral) && bound.is_int())
+                        || (matches!(other, FloatLiteral) && matches!(bound, F32 | F64))
+                }
                 None => {
                     bindings.insert(name.clone(), concrete);
                     true

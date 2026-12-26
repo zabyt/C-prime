@@ -2,11 +2,15 @@ include "../std/sys.cp";
 include "../std/string.cp";
 
 extern fn getchar() -> i32;
+extern fn exit(code: i32);
 
 fn read_line() -> String {
     let mut s: String = String::new();
     while true {
         let c: i32 = getchar();
+        if c < 0 && s.len() == 0 {
+            exit(0);
+        }
         if c < 0 || c == 10 {
             break;
         }
